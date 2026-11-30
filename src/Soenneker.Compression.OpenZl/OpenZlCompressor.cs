@@ -21,12 +21,8 @@ public sealed class OpenZlCompressor : IOpenZlCompressor
         catch (OverflowException e) { throw new InvalidDataException("Integer overflow in OpenZL frame.", e); }
     }
     public OpenZlFrameInfo GetFrameInfo(ReadOnlySpan<byte> source) { var reader = new WireReader(source); return FrameHeader.Read(ref reader, source); }
-    public bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten, OpenZlOptions? options = null)
-    {
-        byte[] encoded = Compress(source, options); bytesWritten = 0;
-        if (!encoded.AsSpan().TryCopyTo(destination)) return false;
-        bytesWritten = encoded.Length; return true;
-    }
+    public bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten, OpenZlOptions? options = null) =>
+        FrameEncoder.TryEncode(source, destination, out bytesWritten, Validate(options));
     public bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten, OpenZlOptions? options = null)
     {
         byte[] decoded = Decompress(source, options); bytesWritten = 0;

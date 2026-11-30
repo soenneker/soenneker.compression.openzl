@@ -1,7 +1,7 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.Linq;
 using System.Numerics;
 using System.Text;
 
@@ -11,61 +11,90 @@ internal static class FrameEncoder
 {
     public static byte[] Encode(ReadOnlySpan<byte> source, OpenZlOptions options)
     {
-        var plans = new List<CompressionPlan>();
-        if (options.Mode is OpenZlCompressionMode.Auto or OpenZlCompressionMode.Store) plans.Add(new(source.ToArray(), []));
-        if (options.Mode is OpenZlCompressionMode.Auto or OpenZlCompressionMode.Lz4)
-            plans.Add(new(Lz4Codec.Encode(source), [new(62, WireWriter.EncodeVarint((ulong)source.Length))]));
-        if (options.Mode == OpenZlCompressionMode.Auto && source.Length > 0 && source.IndexOfAnyExcept(source[0]) < 0)
-            plans.Add(new([source[0]], [new(44, WireWriter.EncodeVarint((ulong)source.Length))]));
-        if (options.Mode == OpenZlCompressionMode.Numeric)
-        {
-            if (source.Length % options.NumericWidth != 0) throw new ArgumentException("Input length must be divisible by NumericWidth.", nameof(source));
-            AddNumeric(plans, source, options.NumericWidth);
-        }
-        else if (options.Mode == OpenZlCompressionMode.Auto)
-            for (int width = 1; width <= 8; width *= 2) if (source.Length % width == 0) AddNumeric(plans, source, width);
-        CompressionPlan best = plans[0];
-        if (plans.Count > 1)
-        {
-            // Frame header and checksum lengths are identical across candidates.
-            using var header = new WireWriter();
-            long bestBlockLength = long.MaxValue;
-            foreach (CompressionPlan plan in plans)
-            {
-                header.SetLength(0);
-                WriteBlockHeader(header, plan, options.FormatVersion);
-                long blockLength = header.Length + plan.Stored.Length;
-                if (blockLength < bestBlockLength)
-                {
-                    bestBlockLength = blockLength;
-                    best = plan;
-                }
-            }
-        }
-        return Write(source, best, options);
+        CompressionPlan plan = SelectPlan(source, options);
+        using var header = new WireWriter();
+        int blockStart = WriteHeader(header, source.Length, plan, options);
+        byte[] frame = new byte[FrameLength(header, plan, source.Length, options)];
+        WriteFrame(frame, source, plan, header, blockStart, options);
+        return frame;
     }
 
-    private static void AddNumeric(List<CompressionPlan> plans, ReadOnlySpan<byte> source, int width)
+    public static bool TryEncode(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten, OpenZlOptions options)
     {
-        int count = source.Length / width;
-        ulong[] raw = new ulong[count];
-        for (int i = 0; i < count; i++) raw[i] = Bits.Number(source.Slice(i * width, width));
+        CompressionPlan plan = SelectPlan(source, options);
+        using var header = new WireWriter();
+        int blockStart = WriteHeader(header, source.Length, plan, options);
+        int length = FrameLength(header, plan, source.Length, options);
+        bytesWritten = 0;
+        if (destination.Length < length)
+            return false;
+
+        WriteFrame(destination[..length], source, plan, header, blockStart, options);
+        bytesWritten = length;
+        return true;
+    }
+
+    private static CompressionPlan SelectPlan(ReadOnlySpan<byte> source, OpenZlOptions options)
+    {
+        if (options.Mode == OpenZlCompressionMode.Store)
+            return CompressionPlan.Store;
+
+        using var header = new WireWriter();
+        var plans = new PlanSelection(header, source.Length, options.FormatVersion);
+        if (options.Mode == OpenZlCompressionMode.Auto)
+            plans.Consider(CompressionPlan.Store);
+        if (options.Mode is OpenZlCompressionMode.Auto or OpenZlCompressionMode.Lz4)
+            plans.Consider(new(Lz4Codec.Encode(source), [new(62, WireWriter.EncodeVarint((ulong)source.Length))]));
+        if (options.Mode == OpenZlCompressionMode.Auto && source.Length > 0 && source.IndexOfAnyExcept(source[0]) < 0)
+            plans.Consider(new([source[0]], [new(44, WireWriter.EncodeVarint((ulong)source.Length))]));
+        if (options.Mode is OpenZlCompressionMode.Numeric or OpenZlCompressionMode.Auto)
+        {
+            int firstWidth = options.Mode == OpenZlCompressionMode.Numeric ? options.NumericWidth : 1;
+            if (source.Length % firstWidth != 0)
+                throw new ArgumentException("Input length must be divisible by NumericWidth.", nameof(source));
+
+            int lastWidth = options.Mode == OpenZlCompressionMode.Numeric ? firstWidth : 8;
+            ulong[] scratch = ArrayPool<ulong>.Shared.Rent(source.Length / firstWidth);
+            try
+            {
+                for (int width = firstWidth; width <= lastWidth; width *= 2)
+                {
+                    if (source.Length % width == 0)
+                        AddNumeric(plans, source, width, scratch.AsSpan(0, source.Length / width));
+                }
+            }
+            finally
+            {
+                ArrayPool<ulong>.Shared.Return(scratch);
+            }
+        }
+        return plans.Best;
+    }
+
+    private static void AddNumeric(PlanSelection plans, ReadOnlySpan<byte> source, int width, Span<ulong> raw)
+    {
+        int count = raw.Length;
+        ulong minimum = ulong.MaxValue;
+        for (int i = 0; i < count; i++)
+        {
+            raw[i] = Bits.Number(source.Slice(i * width, width));
+            minimum = Math.Min(minimum, raw[i]);
+        }
         AddPacked(plans, raw, width, [new(9, [])]);
         if (count == 0) return;
-        ulong[] deltas = new ulong[count - 1]; ulong mask = Bits.Mask(width);
+        Span<ulong> deltas = raw[..(count - 1)]; ulong mask = Bits.Mask(width);
         for (int i = 1; i < count; i++) deltas[i - 1] = unchecked(raw[i] - raw[i - 1]) & mask;
         AddPacked(plans, deltas, width, [new(1, source[..width].ToArray()), new(9, [])]);
         for (int i = 0; i < deltas.Length; i++) deltas[i] = ((deltas[i] << 1) ^ unchecked(0UL - (deltas[i] >> (width * 8 - 1)))) & mask;
         AddPacked(plans, deltas, width, [new(3, []), new(1, source[..width].ToArray()), new(9, [])]);
-        ulong minimum = raw.Min();
         if (minimum != 0)
         {
-            for (int i = 0; i < count; i++) raw[i] -= minimum;
+            for (int i = 0; i < count; i++) raw[i] = Bits.Number(source.Slice(i * width, width)) - minimum;
             byte[] header = new byte[1 + width]; header[0] = (byte)width; Bits.Number(header.AsSpan(1), minimum);
             AddPacked(plans, raw, width, [new(35, header), new(9, [])]);
         }
     }
-    private static void AddPacked(List<CompressionPlan> plans, ulong[] values, int width, List<GraphNode> tail)
+    private static void AddPacked(PlanSelection plans, ReadOnlySpan<ulong> values, int width, List<GraphNode> tail)
     {
         ulong union = 0; foreach (ulong v in values) union |= v;
         int bits = Math.Max(1, 64 - BitOperations.LeadingZeroCount(union));
@@ -75,35 +104,54 @@ internal static class FrameEncoder
         int extra = (int)((long)data.Length * 8 / bits - values.Length);
         byte[] header = extra == 0 ? [descriptor] : [descriptor, (byte)extra];
         List<GraphNode> nodes = [new(28, header), .. tail];
-        plans.Add(new(data, nodes));
+        plans.Consider(new(data, nodes));
         if (data.Length > 16)
         {
             byte[] compressed = Lz4Codec.Encode(data);
-            if (compressed.Length + 4 < data.Length) plans.Add(new(compressed, [new(62, WireWriter.EncodeVarint((ulong)data.Length)), .. nodes]));
+            if (compressed.Length + 4 < data.Length) plans.Consider(new(compressed, [new(62, WireWriter.EncodeVarint((ulong)data.Length)), .. nodes]));
         }
     }
-    private static byte[] Write(ReadOnlySpan<byte> source, CompressionPlan plan, OpenZlOptions options)
+    private static int WriteHeader(WireWriter writer, int sourceLength, CompressionPlan plan, OpenZlOptions options)
     {
-        using var writer = new WireWriter();
         Span<byte> word = stackalloc byte[4]; BinaryPrimitives.WriteUInt32LittleEndian(word, FrameHeader.Magic + (uint)options.FormatVersion); writer.Write(word);
         byte[] comment = Encoding.UTF8.GetBytes(options.Comment ?? "");
         if (comment.Length > 10000 || (comment.Length > 0 && options.FormatVersion < 22)) throw new ArgumentException("Invalid frame comment for the selected version.", nameof(options));
         writer.WriteByte((byte)((options.ContentChecksum ? 1 : 0) | (options.CompressedChecksum ? 2 : 0) | (comment.Length > 0 ? 4 : 0)));
-        writer.WriteByte(1); writer.Varint((ulong)source.Length + 1);
+        writer.WriteByte(1); writer.Varint((ulong)sourceLength + 1);
         if (comment.Length > 0) { writer.Varint((ulong)comment.Length); writer.Write(comment); }
         if (options.CompressedChecksum) writer.WriteByte((byte)XxHash3.Hash(writer.GetBuffer().AsSpan(0, (int)writer.Length)));
         int blockStart = (int)writer.Length;
-        WriteBlockHeader(writer, plan, options.FormatVersion);
-        writer.Write(plan.Stored);
-        if (options.ContentChecksum) { BinaryPrimitives.WriteUInt32LittleEndian(word, (uint)XxHash3.Hash(source)); writer.Write(word); }
-        if (options.CompressedChecksum)
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(word, (uint)XxHash3.Hash(writer.GetBuffer().AsSpan(blockStart, (int)writer.Length - blockStart))); writer.Write(word);
-        }
-        writer.WriteByte(0); return writer.ToArray();
+        WriteBlockHeader(writer, plan, sourceLength, options.FormatVersion);
+        return blockStart;
     }
 
-    private static void WriteBlockHeader(WireWriter writer, CompressionPlan plan, int formatVersion)
+    private static int FrameLength(WireWriter header, CompressionPlan plan, int sourceLength, OpenZlOptions options) =>
+        checked((int)header.Length + (plan.Stored?.Length ?? sourceLength) + (options.ContentChecksum ? 4 : 0) +
+                (options.CompressedChecksum ? 4 : 0) + 1);
+
+    private static void WriteFrame(Span<byte> frame, ReadOnlySpan<byte> source, CompressionPlan plan, WireWriter header, int blockStart, OpenZlOptions options)
+    {
+        // Hash and move the payload before writing the header because source may overlap frame.
+        uint checksum = options.ContentChecksum ? (uint)XxHash3.Hash(source) : 0;
+        ReadOnlySpan<byte> payload = plan.Stored is null ? source : plan.Stored;
+        int headerLength = (int)header.Length;
+        payload.CopyTo(frame[headerLength..]);
+        header.GetBuffer().AsSpan(0, headerLength).CopyTo(frame);
+        int offset = headerLength + payload.Length;
+        if (options.ContentChecksum)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(frame[offset..], checksum);
+            offset += 4;
+        }
+        if (options.CompressedChecksum)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(frame[offset..], (uint)XxHash3.Hash(frame[blockStart..offset]));
+            offset += 4;
+        }
+        frame[offset] = 0;
+    }
+
+    internal static void WriteBlockHeader(WireWriter writer, CompressionPlan plan, int sourceLength, int formatVersion)
     {
         int count = plan.Nodes.Count;
         // Encoder plans use at most four nodes (LZ4, bitpack, delta and zigzag).
@@ -120,7 +168,7 @@ internal static class FrameEncoder
         writer.Packed(values, 1); // no variable inputs
         writer.Packed(values, 1); // one regenerated stream per node
         writer.Packed(values, Bits.Width(count + 1)); // linear chain: output immediately follows input
-        writer.Varint((ulong)plan.Stored.Length);
+        writer.Varint((ulong)(plan.Stored?.Length ?? sourceLength));
         foreach (var node in plan.Nodes) writer.Write(node.Header);
     }
 }
