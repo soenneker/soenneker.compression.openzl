@@ -39,7 +39,7 @@ internal static class Lz4Codec
     }
     public static byte[] Encode(ReadOnlySpan<byte> input)
     {
-        if (input.Length < 12)
+        if (input.Length <= 12)
         {
             byte[] literals = new byte[input.Length + 1];
             literals[0] = (byte)(input.Length << 4);
@@ -47,12 +47,19 @@ internal static class Lz4Codec
             return literals;
         }
 
+        if (input.Length <= 128)
+        {
+            Span<int> positions = stackalloc int[256];
+            positions.Clear();
+            return EncodeMatches(input, positions, compact: true);
+        }
+
         const int tableSize = 1 << 16;
         int[] table = ArrayPool<int>.Shared.Rent(tableSize);
         try
         {
             Array.Fill(table, -1, 0, tableSize);
-            return EncodeMatches(input, table);
+            return EncodeMatches(input, table, compact: false);
         }
         finally
         {
@@ -60,7 +67,7 @@ internal static class Lz4Codec
         }
     }
 
-    private static byte[] EncodeMatches(ReadOnlySpan<byte> input, int[] table)
+    private static byte[] EncodeMatches(ReadOnlySpan<byte> input, Span<int> table, bool compact)
     {
         using var output = new WireWriter();
         int p = 0, anchor = 0;
@@ -68,7 +75,21 @@ internal static class Lz4Codec
         {
             uint word = BinaryPrimitives.ReadUInt32LittleEndian(input[p..]);
             int hash = (int)((word * 2654435761U) >> 16);
-            int previous = table[hash]; table[hash] = p;
+            int previous;
+            if (compact)
+            {
+                // Store the full hash so collisions select the same match as the large table.
+                int slot = hash & 255;
+                while (table[slot] != 0 && table[slot] >> 8 != hash)
+                    slot = (slot + 1) & 255;
+                previous = (table[slot] & 255) - 1;
+                table[slot] = (hash << 8) | (p + 1);
+            }
+            else
+            {
+                previous = table[hash];
+                table[hash] = p;
+            }
             if (previous < 0 || p - previous > 65535 || !input.Slice(previous, 4).SequenceEqual(input.Slice(p, 4))) { p++; continue; }
             int length = 4;
             while (p + length < input.Length - 5 && input[p + length] == input[previous + length]) length++;
