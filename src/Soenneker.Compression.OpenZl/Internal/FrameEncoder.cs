@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Numerics;
@@ -54,54 +53,75 @@ internal static class FrameEncoder
                 throw new ArgumentException("Input length must be divisible by NumericWidth.", nameof(source));
 
             int lastWidth = options.Mode == OpenZlCompressionMode.Numeric ? firstWidth : 8;
-            ulong[] scratch = ArrayPool<ulong>.Shared.Rent(source.Length / firstWidth);
-            try
+            for (int width = firstWidth; width <= lastWidth; width *= 2)
             {
-                for (int width = firstWidth; width <= lastWidth; width *= 2)
-                {
-                    if (source.Length % width == 0)
-                        AddNumeric(plans, source, width, scratch.AsSpan(0, source.Length / width));
-                }
-            }
-            finally
-            {
-                ArrayPool<ulong>.Shared.Return(scratch);
+                if (source.Length % width == 0)
+                    AddNumeric(plans, source, width);
             }
         }
         return plans.Best;
     }
 
-    private static void AddNumeric(PlanSelection plans, ReadOnlySpan<byte> source, int width, Span<ulong> raw)
+    private static void AddNumeric(PlanSelection plans, ReadOnlySpan<byte> source, int width)
     {
-        int count = raw.Length;
-        ulong minimum = ulong.MaxValue;
-        for (int i = 0; i < count; i++)
+        // Measure each candidate in one pass, then pack directly from the original bytes.
+        ulong minimum = ulong.MaxValue, maximum = 0, previous = 0, deltaMax = 0, zigzagMax = 0;
+        ulong mask = Bits.Mask(width);
+        for (int offset = 0; offset < source.Length; offset += width)
         {
-            raw[i] = Bits.Number(source.Slice(i * width, width));
-            minimum = Math.Min(minimum, raw[i]);
+            ulong value = Bits.Number(source.Slice(offset, width));
+            minimum = Math.Min(minimum, value);
+            maximum = Math.Max(maximum, value);
+            if (offset != 0)
+            {
+                ulong delta = unchecked(value - previous) & mask;
+                deltaMax = Math.Max(deltaMax, delta);
+                zigzagMax = Math.Max(zigzagMax, Zigzag(delta, width, mask));
+            }
+            previous = value;
         }
-        AddPacked(plans, raw, width, [new(9, [])]);
-        if (count == 0) return;
-        Span<ulong> deltas = raw[..(count - 1)]; ulong mask = Bits.Mask(width);
-        for (int i = 1; i < count; i++) deltas[i - 1] = unchecked(raw[i] - raw[i - 1]) & mask;
-        AddPacked(plans, deltas, width, [new(1, source[..width].ToArray()), new(9, [])]);
-        for (int i = 0; i < deltas.Length; i++) deltas[i] = ((deltas[i] << 1) ^ unchecked(0UL - (deltas[i] >> (width * 8 - 1)))) & mask;
-        AddPacked(plans, deltas, width, [new(3, []), new(1, source[..width].ToArray()), new(9, [])]);
+
+        AddPacked(plans, source, width, maximum, [new(9, [])]);
+        if (source.IsEmpty) return;
+
+        byte[] first = source[..width].ToArray();
+        AddPacked(plans, source, width, deltaMax, [new(1, first), new(9, [])], delta: true);
+        AddPacked(plans, source, width, zigzagMax, [new(3, []), new(1, first), new(9, [])], delta: true, zigzag: true);
         if (minimum != 0)
         {
-            for (int i = 0; i < count; i++) raw[i] = Bits.Number(source.Slice(i * width, width)) - minimum;
-            byte[] header = new byte[1 + width]; header[0] = (byte)width; Bits.Number(header.AsSpan(1), minimum);
-            AddPacked(plans, raw, width, [new(35, header), new(9, [])]);
+            byte[] header = new byte[1 + width];
+            header[0] = (byte)width;
+            Bits.Number(header.AsSpan(1), minimum);
+            AddPacked(plans, source, width, maximum - minimum, [new(35, header), new(9, [])], minimum);
         }
     }
-    private static void AddPacked(PlanSelection plans, ReadOnlySpan<ulong> values, int width, List<GraphNode> tail)
+
+    private static ulong Zigzag(ulong delta, int width, ulong mask) =>
+        ((delta << 1) ^ unchecked(0UL - (delta >> (width * 8 - 1)))) & mask;
+
+    private static void AddPacked(PlanSelection plans, ReadOnlySpan<byte> source, int width, ulong maximum,
+        List<GraphNode> tail, ulong minimum = 0, bool delta = false, bool zigzag = false)
     {
-        ulong union = 0; foreach (ulong v in values) union |= v;
-        int bits = Math.Max(1, 64 - BitOperations.LeadingZeroCount(union));
-        byte[] data = new byte[checked((int)(((long)values.Length * bits + 7) / 8))];
-        for (int i = 0; i < values.Length; i++) Bits.Write(data, (long)i * bits, bits, values[i]);
+        int count = source.Length / width - (delta ? 1 : 0);
+        int bits = Math.Max(1, 64 - BitOperations.LeadingZeroCount(maximum));
+        byte[] data = new byte[checked((int)(((long)count * bits + 7) / 8))];
+        ulong mask = Bits.Mask(width);
+        ulong previous = delta ? Bits.Number(source[..width]) : 0;
+        int offset = delta ? width : 0;
+        for (int i = 0; i < count; i++, offset += width)
+        {
+            ulong value = Bits.Number(source.Slice(offset, width));
+            ulong packed = value - minimum;
+            if (delta)
+            {
+                packed = unchecked(value - previous) & mask;
+                if (zigzag) packed = Zigzag(packed, width, mask);
+                previous = value;
+            }
+            Bits.Write(data, (long)i * bits, bits, packed);
+        }
         byte descriptor = (byte)((BitOperations.Log2((uint)width) << 6) | (bits - 1));
-        int extra = (int)((long)data.Length * 8 / bits - values.Length);
+        int extra = (int)((long)data.Length * 8 / bits - count);
         byte[] header = extra == 0 ? [descriptor] : [descriptor, (byte)extra];
         List<GraphNode> nodes = [new(28, header), .. tail];
         plans.Consider(new(data, nodes));

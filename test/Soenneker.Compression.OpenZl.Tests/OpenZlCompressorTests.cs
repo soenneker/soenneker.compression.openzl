@@ -7,6 +7,25 @@ namespace Soenneker.Compression.OpenZl.Tests;
 public sealed class OpenZlCompressorTests
 {
     [Test]
+    [Arguments(1)]
+    [Arguments(2)]
+    [Arguments(4)]
+    [Arguments(8)]
+    public async Task Numeric_round_trip_handles_wrapping_deltas(int width)
+    {
+        var compressor = new OpenZlCompressor();
+        var options = new OpenZlOptions { Mode = OpenZlCompressionMode.Numeric, NumericWidth = width };
+        var random = new Random(817);
+        foreach (int count in new[] { 1, 2, 31, 1024 })
+        {
+            var input = new byte[count * width];
+            random.NextBytes(input);
+            byte[] encoded = compressor.Compress(input, options);
+            await Assert.That(compressor.Decompress(encoded).AsSpan().SequenceEqual(input)).IsTrue();
+        }
+    }
+
+    [Test]
     [Arguments(OpenZlCompressionMode.Auto, "91E5EE82565AD3A33080CA6A3C3BF5D586EF58C63C81599CBC08514040447293")]
     [Arguments(OpenZlCompressionMode.Lz4, "25C111373C11CAAA80810F6A8F885D644A38E8A16C4F8C3373BD87B62B2A25E2")]
     [Arguments(OpenZlCompressionMode.Numeric, "F7A1ACC39D9749AB4A1D2E751430E66FAB229C149C41BFD3CF1CD090BE0D5369")]
