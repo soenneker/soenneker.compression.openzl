@@ -7,6 +7,8 @@ namespace Soenneker.Compression.OpenZl;
 
 public sealed class OpenZlCompressor : IOpenZlCompressor
 {
+    private static readonly OpenZlOptions _defaults = new();
+
     public byte[] Compress(ReadOnlySpan<byte> source, OpenZlOptions? options = null) => FrameEncoder.Encode(source, Validate(options));
     public byte[] Decompress(ReadOnlySpan<byte> source, OpenZlOptions? options = null)
     {
@@ -31,7 +33,7 @@ public sealed class OpenZlCompressor : IOpenZlCompressor
     }
     private static OpenZlOptions Validate(OpenZlOptions? options)
     {
-        options ??= new();
+        options ??= _defaults;
         if (options.FormatVersion is < 21 or > 27 || !Enum.IsDefined(options.Mode) || !Bits.NumericWidth(options.NumericWidth)
             || options.MaxOutputBytes < 0 || options.MaxIntermediateBytes < 0 || options.MaxGraphSize is < 2 or > 1048576)
             throw new ArgumentOutOfRangeException(nameof(options), "Invalid OpenZL options.");

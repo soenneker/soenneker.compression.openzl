@@ -82,7 +82,10 @@ internal static class CodecDecoder
                 Require(a!.Type == (id == 44 ? OpenZlDataType.Serial : OpenZlDataType.Struct) && a.Count == 1);
                 ulong copies = h.Varint(); h.End(); Require(copies <= int.MaxValue);
                 byte[] constant = budget.Allocate((long)copies * a.Width);
-                for (int p = 0; p < constant.Length; p += a.Width) a.Data.CopyTo(constant, p);
+                if (a.Width == 1)
+                    Array.Fill(constant, a.Data[0]);
+                else
+                    for (int p = 0; p < constant.Length; p += a.Width) a.Data.CopyTo(constant, p);
                 return [new(constant, a.Type, a.Width)];
             case 53:
                 Numeric(a!); ulong divisor = h.Varint(); h.End(); ulong mask = Bits.Mask(a!.Width);

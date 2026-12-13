@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Linq;
 
 namespace Soenneker.Compression.OpenZl.Internal;
 
@@ -14,7 +13,9 @@ internal static class FrameDecoder
             throw new NotSupportedException("The byte-buffer API requires one serial output.");
         long outputSize = info.OutputSizes[0]!.Value;
         var budget = new DecodeBudget(options);
-        byte[] output = budget.Allocate(outputSize);
+        // Keep the configured budget unchanged even if the final codec supplies the result directly.
+        budget.Reserve(outputSize);
+        byte[]? output = null;
         int outputPosition = 0;
         while (true)
         {
@@ -22,15 +23,28 @@ internal static class FrameDecoder
             int encodedCount = reader.Size(options.MaxGraphSize);
             if (encodedCount == 0) break;
             int nodeCount = encodedCount - 1, storedCount = reader.Size(options.MaxGraphSize);
-            int[] custom = reader.Packed(nodeCount, 1);
-            int standardCount = custom.Count(x => x == 0);
-            int[] standard = reader.Packed(standardCount, info.FormatVersion < 24 ? 6 : 7);
-            int[] ids = new int[nodeCount]; int standardIndex = 0;
-            for (int i = 0; i < nodeCount; i++)
+            if (nodeCount == 0 && storedCount == 1)
             {
-                ids[i] = custom[i] == 0 ? standard[standardIndex++] : reader.Size();
-                if (custom[i] != 0) throw new NotSupportedException($"Custom OpenZL codec {ids[i]} requires an application decoder.");
+                int length = reader.Size(options.MaxOutputBytes);
+                budget.Reserve(length);
+                ReadOnlySpan<byte> bytes = reader.Read(length);
+                uint expected = ReadChecksums(ref reader, info, source, blockStart);
+                if (length > outputSize - outputPosition)
+                    throw new InvalidDataException("Decoded output dimensions mismatch.");
+                if (info.ContentChecksum && (uint)XxHash3.Hash(bytes) != expected)
+                    throw new InvalidDataException("OpenZL content checksum mismatch.");
+
+                output ??= new byte[(int)outputSize];
+                bytes.CopyTo(output.AsSpan(outputPosition));
+                outputPosition += length;
+                continue;
             }
+
+            int[] custom = reader.Packed(nodeCount, 1);
+            int standardCount = custom.AsSpan().Count(0);
+            int[] ids = reader.Packed(standardCount, info.FormatVersion < 24 ? 6 : 7);
+            if (standardCount != nodeCount)
+                throw new NotSupportedException($"Custom OpenZL codec {reader.Size()} requires an application decoder.");
             int[] headerSizes = Lane(ref reader, nodeCount, 0, 1, options.MaxGraphSize);
             int[] variableInputs = Lane(ref reader, nodeCount, 0, 1, options.MaxGraphSize);
             int[] outputCounts = Lane(ref reader, nodeCount, 1, 2, options.MaxGraphSize);
@@ -69,12 +83,7 @@ internal static class FrameDecoder
                 streams[i] = new(data);
             }
             if (storedIndex != storedCount) throw new InvalidDataException("Unused stored stream.");
-            uint contentHash = info.ContentChecksum ? reader.UInt32() : 0;
-            if (info.CompressedChecksum)
-            {
-                uint actual = (uint)XxHash3.Hash(source.Slice(blockStart, reader.Position - blockStart));
-                if (reader.UInt32() != actual) throw new InvalidDataException("OpenZL compressed checksum mismatch.");
-            }
+            uint contentHash = ReadChecksums(ref reader, info, source, blockStart);
             foreach (var node in nodes)
             {
                 CodecStream[] inputs = new CodecStream[node.InputCount];
@@ -85,14 +94,33 @@ internal static class FrameDecoder
                 for (int i = 0; i < results.Length; i++) streams[node.Outputs[i]] = results[i];
             }
             CodecStream result = streams[^1] ?? throw new InvalidDataException("Missing decoded output.");
-            if (result.Type != OpenZlDataType.Serial || result.Data.Length > output.Length - outputPosition) throw new InvalidDataException("Decoded output dimensions mismatch.");
+            if (result.Type != OpenZlDataType.Serial || result.Data.Length > outputSize - outputPosition) throw new InvalidDataException("Decoded output dimensions mismatch.");
             if (info.ContentChecksum && (uint)XxHash3.Hash(result.Data) != contentHash) throw new InvalidDataException("OpenZL content checksum mismatch.");
-            result.Data.CopyTo(output, outputPosition); outputPosition += result.Data.Length;
+            if (output is null && result.Data.Length == outputSize)
+                output = result.Data;
+            else
+            {
+                output ??= new byte[(int)outputSize];
+                result.Data.CopyTo(output, outputPosition);
+            }
+            outputPosition += result.Data.Length;
         }
-        if (outputPosition != output.Length) throw new InvalidDataException("OpenZL output size mismatch.");
+        if (outputPosition != outputSize) throw new InvalidDataException("OpenZL output size mismatch.");
         consumed = reader.Position;
-        return output;
+        return output ?? [];
     }
+
+    private static uint ReadChecksums(ref WireReader reader, OpenZlFrameInfo info, ReadOnlySpan<byte> source, int blockStart)
+    {
+        uint contentHash = info.ContentChecksum ? reader.UInt32() : 0;
+        if (info.CompressedChecksum)
+        {
+            uint actual = (uint)XxHash3.Hash(source.Slice(blockStart, reader.Position - blockStart));
+            if (reader.UInt32() != actual) throw new InvalidDataException("OpenZL compressed checksum mismatch.");
+        }
+        return contentHash;
+    }
+
     private static int[] Lane(ref WireReader reader, int count, int zero, int bias, int limit)
     {
         int[] values = reader.Packed(count, 1);

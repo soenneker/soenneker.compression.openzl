@@ -1,8 +1,11 @@
-// Scalar managed translation of xxHash's XXH3_64bits, as vendored by Meta OpenZL.
+// Managed translation of xxHash's XXH3_64bits, as vendored by Meta OpenZL.
 // Copyright (c) Yann Collet. BSD-2-Clause; see THIRD-PARTY-NOTICES.
 using System;
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Soenneker.Compression.OpenZl.Internal;
 
@@ -88,6 +91,22 @@ internal static class XxHash3
     {
         unchecked
         {
+            if (Avx2.IsSupported)
+            {
+                Span<Vector256<ulong>> sums = MemoryMarshal.Cast<ulong, Vector256<ulong>>(lanes);
+                ReadOnlySpan<Vector256<ulong>> input = MemoryMarshal.Cast<byte, Vector256<ulong>>(data.Slice(offset, 64));
+                ReadOnlySpan<Vector256<ulong>> keys = MemoryMarshal.Cast<byte, Vector256<ulong>>(Secret.Slice(secret, 64));
+                for (int i = 0; i < 2; i++)
+                {
+                    Vector256<ulong> value = input[i];
+                    Vector256<ulong> key = value ^ keys[i];
+                    // Swap adjacent 64-bit lanes and multiply each key's low and high halves.
+                    sums[i] += Avx2.Shuffle(value.AsUInt32(), 0x4e).AsUInt64() +
+                               Avx2.Multiply(key.AsUInt32(), (key >> 32).AsUInt32());
+                }
+                return;
+            }
+
             for (int i = 0; i < 8; i++)
             {
                 ulong value = U64(data, offset + i * 8), key = value ^ U64(Secret, secret + i * 8);

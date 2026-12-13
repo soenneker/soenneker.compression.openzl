@@ -22,7 +22,14 @@ internal static class Lz4Codec
             int offset = BinaryPrimitives.ReadUInt16LittleEndian(source[p..]); p += 2;
             int match = checked(Length(source, ref p, token & 15) + 4);
             if (offset == 0 || offset > q || match > output.Length - q) throw new InvalidDataException("Invalid LZ4 match.");
-            for (int i = 0; i < match; i++) output[q + i] = output[q + i - offset];
+            // A match may reference its own output. Double the initialized prefix on each copy.
+            int copied = 0;
+            while (copied < match)
+            {
+                int chunk = Math.Min(match - copied, offset + copied);
+                output.AsSpan(q - offset, chunk).CopyTo(output.AsSpan(q + copied));
+                copied += chunk;
+            }
             q += match;
         }
         if (q != outputSize) throw new InvalidDataException("LZ4 output size mismatch.");
@@ -37,21 +44,23 @@ internal static class Lz4Codec
         }
         return length;
     }
-    public static byte[] Encode(ReadOnlySpan<byte> input)
+    public static void Encode(ReadOnlySpan<byte> input, WireWriter output)
     {
+        output.Reset();
         if (input.Length <= 12)
         {
-            byte[] literals = new byte[input.Length + 1];
+            Span<byte> literals = output.Append(input.Length + 1);
             literals[0] = (byte)(input.Length << 4);
-            input.CopyTo(literals.AsSpan(1));
-            return literals;
+            input.CopyTo(literals[1..]);
+            return;
         }
 
         if (input.Length <= 128)
         {
             Span<int> positions = stackalloc int[256];
             positions.Clear();
-            return EncodeMatches(input, positions, compact: true);
+            EncodeMatches(input, positions, output, compact: true);
+            return;
         }
 
         const int tableSize = 1 << 16;
@@ -59,7 +68,7 @@ internal static class Lz4Codec
         try
         {
             Array.Fill(table, -1, 0, tableSize);
-            return EncodeMatches(input, table, compact: false);
+            EncodeMatches(input, table, output, compact: false);
         }
         finally
         {
@@ -67,9 +76,8 @@ internal static class Lz4Codec
         }
     }
 
-    private static byte[] EncodeMatches(ReadOnlySpan<byte> input, Span<int> table, bool compact)
+    private static void EncodeMatches(ReadOnlySpan<byte> input, Span<int> table, WireWriter output, bool compact)
     {
-        using var output = new WireWriter();
         int p = 0, anchor = 0;
         while (p <= input.Length - 12)
         {
@@ -91,8 +99,7 @@ internal static class Lz4Codec
                 table[hash] = p;
             }
             if (previous < 0 || p - previous > 65535 || !input.Slice(previous, 4).SequenceEqual(input.Slice(p, 4))) { p++; continue; }
-            int length = 4;
-            while (p + length < input.Length - 5 && input[p + length] == input[previous + length]) length++;
+            int length = 4 + input[(p + 4)..^5].CommonPrefixLength(input[(previous + 4)..]);
             int literal = p - anchor, encodedMatch = length - 4;
             output.WriteByte((byte)((Math.Min(literal, 15) << 4) | Math.Min(encodedMatch, 15)));
             Extra(output, literal); output.Write(input.Slice(anchor, literal));
@@ -101,7 +108,6 @@ internal static class Lz4Codec
         }
         int tail = input.Length - anchor;
         output.WriteByte((byte)(Math.Min(tail, 15) << 4)); Extra(output, tail); output.Write(input[anchor..]);
-        return output.ToArray();
     }
     private static void Extra(WireWriter writer, int value)
     {
