@@ -11,6 +11,12 @@ internal static class Bits
     public static bool NumericWidth(int width) => width is 1 or 2 or 4 or 8;
     public static ulong Read(ReadOnlySpan<byte> data, long offset, int bits)
     {
+        // Read a whole word when the field fits. The byte loop handles tails and straddling fields.
+        int start = checked((int)(offset >> 3));
+        int bit = (int)(offset & 7);
+        if (start >= 0 && data.Length - start >= sizeof(ulong) && bits > 0 && bits <= 64 - bit)
+            return (BinaryPrimitives.ReadUInt64LittleEndian(data[start..]) >> bit) & (ulong.MaxValue >> (64 - bits));
+
         ulong value = 0;
         for (int done = 0; done < bits;)
         {

@@ -7,6 +7,22 @@ namespace Soenneker.Compression.OpenZl.Tests;
 public sealed class OpenZlCompressorTests
 {
     [Test]
+    public async Task Lz4_round_trips_across_match_table_boundaries()
+    {
+        var compressor = new OpenZlCompressor();
+        var options = new OpenZlOptions { Mode = OpenZlCompressionMode.Lz4 };
+        var random = new Random(741);
+        foreach (int length in new[] { 127, 128, 129, 255, 256, 257, 511, 512, 513 })
+        {
+            var input = new byte[length];
+            random.NextBytes(input);
+            input.AsSpan(0, 24).CopyTo(input.AsSpan(length - 32));
+            byte[] encoded = compressor.Compress(input, options);
+            await Assert.That(compressor.Decompress(encoded).AsSpan().SequenceEqual(input)).IsTrue();
+        }
+    }
+
+    [Test]
     [Arguments(1)]
     [Arguments(2)]
     [Arguments(4)]

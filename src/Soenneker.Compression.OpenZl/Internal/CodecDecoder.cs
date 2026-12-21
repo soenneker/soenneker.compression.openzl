@@ -85,7 +85,16 @@ internal static class CodecDecoder
                 if (a.Width == 1)
                     Array.Fill(constant, a.Data[0]);
                 else
-                    for (int p = 0; p < constant.Length; p += a.Width) a.Data.CopyTo(constant, p);
+                {
+                    if (copies > 0)
+                        a.Data.CopyTo(constant, 0);
+                    for (int filled = a.Width; filled < constant.Length;)
+                    {
+                        int length = Math.Min(filled, constant.Length - filled);
+                        constant.AsSpan(0, length).CopyTo(constant.AsSpan(filled));
+                        filled += length;
+                    }
+                }
                 return [new(constant, a.Type, a.Width)];
             case 53:
                 Numeric(a!); ulong divisor = h.Varint(); h.End(); ulong mask = Bits.Mask(a!.Width);
@@ -117,7 +126,10 @@ internal static class CodecDecoder
                 foreach (var stream in inputs) { stream.Data.CopyTo(joined, at); at += stream.Data.Length; }
                 return [new(joined, joinType, joinWidth)];
             case 56:
-                h.End(); Numeric(a!); return Enumerable.Repeat(a!, node.OutputCount).ToArray();
+                h.End(); Numeric(a!);
+                var repeated = new CodecStream[node.OutputCount];
+                Array.Fill(repeated, a!);
+                return repeated;
             case 18:
                 Numeric(a!); Numeric(inputs[1]); var exceptions = inputs[1]; Require(a!.Width <= exceptions.Width);
                 ulong sentinel = h.Remaining == 0 ? Bits.Mask(a.Width) : h.Varint(); h.End(); Require(sentinel <= Bits.Mask(a.Width));

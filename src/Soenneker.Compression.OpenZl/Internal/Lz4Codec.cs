@@ -63,6 +63,14 @@ internal static class Lz4Codec
             return;
         }
 
+        if (input.Length <= 512)
+        {
+            Span<int> positions = stackalloc int[1024];
+            positions.Clear();
+            EncodeMatches(input, positions, output, compact: true);
+            return;
+        }
+
         const int tableSize = 1 << 16;
         int[] table = ArrayPool<int>.Shared.Rent(tableSize);
         try
@@ -87,11 +95,11 @@ internal static class Lz4Codec
             if (compact)
             {
                 // Store the full hash so collisions select the same match as the large table.
-                int slot = hash & 255;
-                while (table[slot] != 0 && table[slot] >> 8 != hash)
-                    slot = (slot + 1) & 255;
-                previous = (table[slot] & 255) - 1;
-                table[slot] = (hash << 8) | (p + 1);
+                int slot = hash & (table.Length - 1);
+                while (table[slot] != 0 && table[slot] >> 10 != hash)
+                    slot = (slot + 1) & (table.Length - 1);
+                previous = (table[slot] & 1023) - 1;
+                table[slot] = (hash << 10) | (p + 1);
             }
             else
             {
