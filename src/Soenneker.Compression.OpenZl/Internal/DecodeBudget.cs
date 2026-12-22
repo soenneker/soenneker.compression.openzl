@@ -2,7 +2,7 @@ using System.IO;
 
 namespace Soenneker.Compression.OpenZl.Internal;
 
-internal sealed class DecodeBudget(OpenZlOptions options)
+internal struct DecodeBudget(OpenZlOptions options)
 {
     private long _allocated;
     public void Reserve(long size)

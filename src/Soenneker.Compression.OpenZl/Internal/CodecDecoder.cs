@@ -17,10 +17,10 @@ internal static class CodecDecoder
     };
     private static void Require(bool condition, string message = "Invalid codec input.") { if (!condition) throw new InvalidDataException(message); }
     private static void Numeric(CodecStream input) => Require(input.Type == OpenZlDataType.Numeric && Bits.NumericWidth(input.Width));
-    public static CodecStream[] Decode(GraphNode node, ReadOnlySpan<CodecStream> inputs, DecodeBudget budget)
+    public static CodecStream[] Decode(in GraphNode node, ReadOnlySpan<byte> header, ReadOnlySpan<CodecStream> inputs, ref DecodeBudget budget)
     {
         int id = node.Codec;
-        var h = new WireReader(node.Header);
+        var h = new WireReader(header);
         CodecStream? a = inputs.Length > 0 ? inputs[0] : null;
         if (id is not (55 or 56 or 57 or 58 or 59)) Require(node.OutputCount == 1, "Unexpected regenerated stream count.");
         switch (id)
@@ -50,9 +50,9 @@ internal static class CodecDecoder
                 return [new(a.Data, OpenZlDataType.String, 1, lengths)];
             case 1:
                 Numeric(a!);
-                if (node.Header.Length == 0) { Require(a!.Count == 0); return [a]; }
-                Require(node.Header.Length == a!.Width);
-                ulong previous = Bits.Number(node.Header);
+                if (header.Length == 0) { Require(a!.Count == 0); return [a]; }
+                Require(header.Length == a!.Width);
+                ulong previous = Bits.Number(header);
                 byte[] delta = budget.Allocate((long)a.Data.Length + a.Width);
                 Bits.Number(delta.AsSpan(0, a.Width), previous);
                 for (int i = 0; i < a.Count; i++) { previous = unchecked(previous + a.Number(i)); Bits.Number(delta.AsSpan((i + 1) * a.Width, a.Width), previous); }
@@ -63,12 +63,8 @@ internal static class CodecDecoder
                 for (int i = 0; i < a.Count; i++) { ulong v = a.Number(i); Bits.Number(zigzag.AsSpan(i * a.Width, a.Width), (v >> 1) ^ unchecked(0UL - (v & 1))); }
                 return [new(zigzag, a.Type, a.Width)];
             case 27: case 28:
-                Require(a!.Type == OpenZlDataType.Serial && node.Header.Length is 1 or 2);
-                byte first = h.Byte(); int bits = (first & 63) + 1, elementWidth = 1 << (first >> 6);
-                int extra = h.Remaining > 0 ? h.Byte() : 0; h.End();
-                Require(bits <= elementWidth * 8 && (id != 27 || elementWidth == 1));
-                long count = (long)a.Data.Length * 8 / bits - extra;
-                Require(count >= 0 && (count * bits + 7) / 8 == a.Data.Length);
+                Require(a!.Type == OpenZlDataType.Serial);
+                long count = PackedCount(header, a.Data.Length, id, out int bits, out int elementWidth);
                 byte[] unpacked = budget.Allocate(count * elementWidth);
                 for (int i = 0; i < count; i++) Bits.Number(unpacked.AsSpan(i * elementWidth, elementWidth), Bits.Read(a.Data, (long)i * bits, bits));
                 return [new(unpacked, id == 27 ? OpenZlDataType.Serial : OpenZlDataType.Numeric, elementWidth)];
@@ -104,7 +100,7 @@ internal static class CodecDecoder
                 return [new(product, a.Type, a.Width)];
             case 62:
                 Require(a!.Type == OpenZlDataType.Serial); int size = h.Size(); h.End();
-                return [new(Lz4Codec.Decode(a.Data, size, budget))];
+                return [new(Lz4Codec.Decode(a.Data, size, ref budget))];
             case 2:
                 h.End(); Require(a!.Type == OpenZlDataType.Struct);
                 if (a.Count == 0) return [a];
@@ -139,7 +135,7 @@ internal static class CodecDecoder
             case 36: case 37: case 38:
                 h.End(); Require(a!.Type == (id == 36 ? OpenZlDataType.Struct : id == 37 ? OpenZlDataType.Numeric : OpenZlDataType.String));
                 var indices = inputs[1]; Numeric(indices);
-                if (id == 38) return [TokenizeStrings(a, indices, budget)];
+                if (id == 38) return [TokenizeStrings(a, indices, ref budget)];
                 byte[] tokens = budget.Allocate((long)indices.Count * a.Width);
                 for (int i = 0; i < indices.Count; i++) { ulong index = indices.Number(i); Require(index < (ulong)a.Count); a.Data.AsSpan((int)index * a.Width, a.Width).CopyTo(tokens.AsSpan(i * a.Width)); }
                 return [new(tokens, a.Type, a.Width)];
@@ -166,7 +162,50 @@ internal static class CodecDecoder
             default: throw new NotSupportedException($"OpenZL standard codec {id} is not implemented.");
         }
     }
-    private static CodecStream TokenizeStrings(CodecStream alphabet, CodecStream indices, DecodeBudget budget)
+    internal static long PackedCount(ReadOnlySpan<byte> header, int length, int codec, out int bits, out int width)
+    {
+        Require(header.Length is 1 or 2);
+        bits = (header[0] & 63) + 1;
+        width = 1 << (header[0] >> 6);
+        int extra = header.Length == 2 ? header[1] : 0;
+        Require(bits <= width * 8 && (codec != 27 || width == 1));
+        long count = (long)length * 8 / bits - extra;
+        Require(count >= 0 && (count * bits + 7) / 8 == length);
+        return count;
+    }
+
+    // Fused equivalent of bit unpacking followed by optional zigzag, delta or range decoding.
+    internal static void UnpackNumeric(ReadOnlySpan<byte> packed, Span<byte> output, int bits, int width,
+        bool delta, bool zigzag, ulong initial)
+    {
+        ulong value = initial;
+        ulong maximum = Bits.Mask(width) - initial;
+        if (delta)
+        {
+            Bits.Number(output[..width], initial);
+            output = output[width..];
+        }
+
+        long bit = 0;
+        for (int offset = 0; offset < output.Length; offset += width, bit += bits)
+        {
+            ulong next = Bits.Read(packed, bit, bits);
+            if (delta)
+            {
+                if (zigzag)
+                    next = (next >> 1) ^ unchecked(0UL - (next & 1));
+                value = unchecked(value + next);
+            }
+            else
+            {
+                Require(next <= maximum);
+                value = initial + next;
+            }
+            Bits.Number(output.Slice(offset, width), value);
+        }
+    }
+
+    private static CodecStream TokenizeStrings(CodecStream alphabet, CodecStream indices, ref DecodeBudget budget)
     {
         int[] offsets = new int[alphabet.Count + 1];
         for (int i = 0; i < alphabet.Count; i++) offsets[i + 1] = checked(offsets[i] + alphabet.Lengths![i]);

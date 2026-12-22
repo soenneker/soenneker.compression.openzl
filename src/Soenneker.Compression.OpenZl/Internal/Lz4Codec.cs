@@ -7,16 +7,22 @@ namespace Soenneker.Compression.OpenZl.Internal;
 
 internal static class Lz4Codec
 {
-    public static byte[] Decode(ReadOnlySpan<byte> source, int outputSize, DecodeBudget budget)
+    public static byte[] Decode(ReadOnlySpan<byte> source, int outputSize, ref DecodeBudget budget)
     {
         byte[] output = budget.Allocate(outputSize);
+        Decode(source, output);
+        return output;
+    }
+
+    public static void Decode(ReadOnlySpan<byte> source, Span<byte> output)
+    {
         int p = 0, q = 0;
         while (p < source.Length)
         {
             int token = source[p++];
             int literals = Length(source, ref p, token >> 4);
             if (literals > source.Length - p || literals > output.Length - q) throw new InvalidDataException("Invalid LZ4 literals.");
-            source.Slice(p, literals).CopyTo(output.AsSpan(q)); p += literals; q += literals;
+            source.Slice(p, literals).CopyTo(output[q..]); p += literals; q += literals;
             if (p == source.Length) break;
             if (p + 2 > source.Length) throw new InvalidDataException("Truncated LZ4 offset.");
             int offset = BinaryPrimitives.ReadUInt16LittleEndian(source[p..]); p += 2;
@@ -27,13 +33,12 @@ internal static class Lz4Codec
             while (copied < match)
             {
                 int chunk = Math.Min(match - copied, offset + copied);
-                output.AsSpan(q - offset, chunk).CopyTo(output.AsSpan(q + copied));
+                output.Slice(q - offset, chunk).CopyTo(output[(q + copied)..]);
                 copied += chunk;
             }
             q += match;
         }
-        if (q != outputSize) throw new InvalidDataException("LZ4 output size mismatch.");
-        return output;
+        if (q != output.Length) throw new InvalidDataException("LZ4 output size mismatch.");
     }
     private static int Length(ReadOnlySpan<byte> input, ref int p, int length)
     {

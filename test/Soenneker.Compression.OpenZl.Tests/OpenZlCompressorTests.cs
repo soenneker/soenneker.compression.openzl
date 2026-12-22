@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
 
@@ -6,6 +7,47 @@ namespace Soenneker.Compression.OpenZl.Tests;
 
 public sealed class OpenZlCompressorTests
 {
+    [Test]
+    [Arguments(OpenZlCompressionMode.Auto)]
+    [Arguments(OpenZlCompressionMode.Store)]
+    [Arguments(OpenZlCompressionMode.Lz4)]
+    [Arguments(OpenZlCompressionMode.Numeric)]
+    public async Task TryDecompress_accepts_overlap_and_leaves_failed_destinations_untouched(OpenZlCompressionMode mode)
+    {
+        var compressor = new OpenZlCompressor();
+        var input = new byte[4096];
+        if (mode != OpenZlCompressionMode.Auto)
+            for (int i = 0; i < input.Length; i++)
+                input[i] = (byte)(i / 4);
+
+        byte[] frame = compressor.Compress(input, new OpenZlOptions { Mode = mode, Comment = "test", CompressedChecksum = false });
+        var buffer = new byte[Math.Max(frame.Length, input.Length)];
+        frame.CopyTo(buffer, 0);
+        await Assert.That(compressor.TryDecompress(buffer.AsSpan(0, frame.Length), buffer, out int written)).IsTrue();
+        await Assert.That(written).IsEqualTo(input.Length);
+        await Assert.That(buffer.AsSpan(0, written).SequenceEqual(input)).IsTrue();
+
+        Array.Fill(buffer, (byte)0xA5);
+        await Assert.That(compressor.TryDecompress(frame, buffer.AsSpan(0, input.Length - 1), out written)).IsFalse();
+        await Assert.That(written).IsEqualTo(0);
+        await Assert.That(buffer.AsSpan().IndexOfAnyExcept((byte)0xA5)).IsEqualTo(-1);
+
+        byte[] trailing = [.. frame, 0];
+        frame[^2] ^= 1; // Corrupt the content checksum.
+        foreach (byte[] invalid in new[] { frame, trailing })
+        {
+            try
+            {
+                compressor.TryDecompress(invalid, buffer, out _);
+                throw new Exception("Invalid frame was accepted.");
+            }
+            catch (InvalidDataException)
+            {
+                await Assert.That(buffer.AsSpan().IndexOfAnyExcept((byte)0xA5)).IsEqualTo(-1);
+            }
+        }
+    }
+
     [Test]
     public async Task Numeric_frames_preserve_the_full_utf8_comment_and_multibyte_values()
     {

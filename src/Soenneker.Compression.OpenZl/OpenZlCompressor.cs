@@ -27,10 +27,11 @@ public sealed class OpenZlCompressor : IOpenZlCompressor
         FrameEncoder.TryEncode(source, destination, out bytesWritten, Validate(options));
     public bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten, OpenZlOptions? options = null)
     {
-        byte[] decoded = Decompress(source, options); bytesWritten = 0;
-        if (!decoded.AsSpan().TryCopyTo(destination)) return false;
-        bytesWritten = decoded.Length; return true;
+        options = Validate(options);
+        try { return FrameDecoder.TryDecode(source, destination, out bytesWritten, options); }
+        catch (OverflowException e) { throw new InvalidDataException("Integer overflow in OpenZL frame.", e); }
     }
+
     private static OpenZlOptions Validate(OpenZlOptions? options)
     {
         options ??= _defaults;
