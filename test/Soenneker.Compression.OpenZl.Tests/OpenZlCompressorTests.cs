@@ -7,6 +7,26 @@ namespace Soenneker.Compression.OpenZl.Tests;
 public sealed class OpenZlCompressorTests
 {
     [Test]
+    public async Task Numeric_frames_preserve_the_full_utf8_comment_and_multibyte_values()
+    {
+        var compressor = new OpenZlCompressor();
+        string comment = new string('\u20ac', 3333) + "!";
+        var options = new OpenZlOptions { Comment = comment, Mode = OpenZlCompressionMode.Numeric, NumericWidth = 8 };
+        var source = new byte[8192];
+        for (int i = 0; i < source.Length; i += 8)
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(source.AsSpan(i), ulong.MaxValue - (ulong)(i % 136));
+
+        byte[] frame = compressor.Compress(source, options);
+        await Assert.That(compressor.GetFrameInfo(frame).Comment).IsEqualTo(comment);
+        await Assert.That(compressor.Decompress(frame).AsSpan().SequenceEqual(source)).IsTrue();
+
+        var output = new byte[frame.Length];
+        await Assert.That(compressor.TryCompress(source, output, out int written, options)).IsTrue();
+        await Assert.That(written).IsEqualTo(frame.Length);
+        await Assert.That(output.AsSpan().SequenceEqual(frame)).IsTrue();
+    }
+
+    [Test]
     public async Task Decode_reuses_graph_storage_across_small_and_large_blocks()
     {
         // Three chains of 2, 18 and 4 alternating serial-to-numeric and numeric-to-serial nodes.

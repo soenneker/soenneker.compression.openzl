@@ -1,6 +1,5 @@
 using System;
 using System.Buffers;
-using System.Numerics;
 
 namespace Soenneker.Compression.OpenZl.Internal;
 
@@ -57,18 +56,6 @@ internal sealed class WireWriter : IDisposable
         Span<byte> buffer = Append(length);
         buffer.Clear();
         for (int i = 0; i < values.Length; i++) Bits.Write(buffer, (long)i * bits, bits, (ulong)values[i]);
-    }
-
-    public static byte[] EncodeVarint(ulong value)
-    {
-        byte[] bytes = new byte[BitOperations.Log2(value) / 7 + 1];
-        for (int i = 0; i < bytes.Length - 1; i++)
-        {
-            bytes[i] = (byte)(value | 128);
-            value >>= 7;
-        }
-        bytes[^1] = (byte)value;
-        return bytes;
     }
 
     public void Dispose()
