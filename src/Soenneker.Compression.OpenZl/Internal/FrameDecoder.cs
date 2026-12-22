@@ -17,6 +17,9 @@ internal static class FrameDecoder
         budget.Reserve(outputSize);
         byte[]? output = null;
         int outputPosition = 0;
+        // Six non-overlapping lanes for small graphs, reused for every block.
+        const int laneSize = 16;
+        Span<int> scratch = stackalloc int[6 * laneSize];
         while (true)
         {
             int blockStart = reader.Position;
@@ -40,19 +43,25 @@ internal static class FrameDecoder
                 continue;
             }
 
-            int[] custom = reader.Packed(nodeCount, 1);
-            int standardCount = custom.AsSpan().Count(0);
-            int[] ids = reader.Packed(standardCount, info.FormatVersion < 24 ? 6 : 7);
+            Span<int> custom = nodeCount <= laneSize ? scratch[..nodeCount] : new int[nodeCount];
+            reader.Packed(custom, 1);
+            int standardCount = custom.Count(0);
+            Span<int> ids = custom[..standardCount];
+            reader.Packed(ids, info.FormatVersion < 24 ? 6 : 7);
             if (standardCount != nodeCount)
                 throw new NotSupportedException($"Custom OpenZL codec {reader.Size()} requires an application decoder.");
-            int[] headerSizes = Lane(ref reader, nodeCount, 0, 1, options.MaxGraphSize);
-            int[] variableInputs = Lane(ref reader, nodeCount, 0, 1, options.MaxGraphSize);
-            int[] outputCounts = Lane(ref reader, nodeCount, 1, 2, options.MaxGraphSize);
+            Span<int> headerSizes = nodeCount <= laneSize ? scratch.Slice(laneSize, nodeCount) : new int[nodeCount];
+            ReadLane(ref reader, headerSizes, 0, 1, options.MaxGraphSize);
+            Span<int> variableInputs = nodeCount <= laneSize ? scratch.Slice(2 * laneSize, nodeCount) : new int[nodeCount];
+            ReadLane(ref reader, variableInputs, 0, 1, options.MaxGraphSize);
+            Span<int> outputCounts = nodeCount <= laneSize ? scratch.Slice(3 * laneSize, nodeCount) : new int[nodeCount];
+            ReadLane(ref reader, outputCounts, 1, 2, options.MaxGraphSize);
             long totalRegens = 0; foreach (int count in outputCounts) totalRegens += count;
             if (totalRegens + storedCount > options.MaxGraphSize) throw new InvalidDataException("OpenZL graph exceeds configured limits.");
             int streamCount = (int)totalRegens + storedCount;
-            int[] distances = reader.Packed((int)totalRegens, Bits.Width(streamCount));
-            int[] storedSizes = new int[storedCount];
+            Span<int> distances = totalRegens <= laneSize ? scratch.Slice(4 * laneSize, (int)totalRegens) : new int[(int)totalRegens];
+            reader.Packed(distances, Bits.Width(streamCount));
+            Span<int> storedSizes = storedCount <= laneSize ? scratch.Slice(5 * laneSize, storedCount) : new int[storedCount];
             for (int i = 0; i < storedCount; i++) storedSizes[i] = reader.Size(options.MaxOutputBytes);
             GraphNode[] nodes = new GraphNode[nodeCount];
             bool[] regenerated = new bool[streamCount];
@@ -64,17 +73,19 @@ internal static class FrameDecoder
                 int inputCount = checked(fixedInputs + variableInputs[i]);
                 int inputEnd = checked(inputStart + inputCount);
                 if (inputEnd > streamCount) throw new InvalidDataException("Graph input exceeds stream count.");
-                var node = new GraphNode(ids[i], reader.Read(headerSizes[i]).ToArray(), inputCount, outputCounts[i]) { InputStart = inputStart, Outputs = new int[outputCounts[i]] };
+                var node = new GraphNode(ids[i], reader.Read(headerSizes[i]).ToArray(), inputCount, outputCounts[i]) { InputStart = inputStart, OutputStart = distanceIndex };
                 for (int j = 0; j < node.OutputCount; j++)
                 {
-                    int target = checked(inputEnd + distances[distanceIndex++]);
+                    int target = checked(inputEnd + distances[distanceIndex]);
                     if (target >= streamCount || regenerated[target]) throw new InvalidDataException("Invalid graph edge.");
-                    regenerated[target] = true; node.Outputs[j] = target;
+                    regenerated[target] = true;
+                    // Replace each consumed distance with its validated absolute stream index.
+                    distances[distanceIndex++] = target;
                 }
                 inputStart = inputEnd; nodes[i] = node;
             }
             if (inputStart != streamCount - 1) throw new InvalidDataException("Graph does not terminate in one output.");
-            CodecStream?[] streams = new CodecStream?[streamCount]; int storedIndex = 0;
+            var streams = new CodecStream[streamCount]; int storedIndex = 0;
             for (int i = 0; i < streamCount; i++)
             {
                 if (regenerated[i]) continue;
@@ -86,12 +97,14 @@ internal static class FrameDecoder
             uint contentHash = ReadChecksums(ref reader, info, source, blockStart);
             foreach (var node in nodes)
             {
-                CodecStream[] inputs = new CodecStream[node.InputCount];
-                for (int i = 0; i < inputs.Length; i++) inputs[i] = streams[node.InputStart + i] ?? throw new InvalidDataException("Graph input has no producer.");
+                Span<CodecStream> inputs = streams.AsSpan(node.InputStart, node.InputCount);
+                foreach (CodecStream input in inputs)
+                    if (input is null) throw new InvalidDataException("Graph input has no producer.");
+
                 CodecStream[] results = CodecDecoder.Decode(node, inputs, budget);
-                for (int i = 0; i < inputs.Length; i++) streams[node.InputStart + i] = null;
+                inputs.Clear();
                 if (results.Length != node.OutputCount) throw new InvalidDataException("Codec output arity mismatch.");
-                for (int i = 0; i < results.Length; i++) streams[node.Outputs[i]] = results[i];
+                for (int i = 0; i < results.Length; i++) streams[distances[node.OutputStart + i]] = results[i];
             }
             CodecStream result = streams[^1] ?? throw new InvalidDataException("Missing decoded output.");
             if (result.Type != OpenZlDataType.Serial || result.Data.Length > outputSize - outputPosition) throw new InvalidDataException("Decoded output dimensions mismatch.");
@@ -121,10 +134,9 @@ internal static class FrameDecoder
         return contentHash;
     }
 
-    private static int[] Lane(ref WireReader reader, int count, int zero, int bias, int limit)
+    private static void ReadLane(ref WireReader reader, scoped Span<int> values, int zero, int bias, int limit)
     {
-        int[] values = reader.Packed(count, 1);
+        reader.Packed(values, 1);
         for (int i = 0; i < values.Length; i++) values[i] = values[i] == 0 ? zero : checked(reader.Size(limit - bias) + bias);
-        return values;
     }
 }

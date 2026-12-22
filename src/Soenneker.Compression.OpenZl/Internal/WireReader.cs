@@ -36,13 +36,11 @@ internal ref struct WireReader(ReadOnlySpan<byte> data)
         if (value > (ulong)maximum) throw new InvalidDataException("OpenZL size exceeds its configured limit.");
         return (int)value;
     }
-    public int[] Packed(int count, int bits)
+    public void Packed(scoped Span<int> values, int bits)
     {
-        if (count < 0 || bits is < 0 or > 31) throw new InvalidDataException("Invalid packed integer array.");
-        var input = Read(checked((int)(((long)count * bits + 7) / 8)));
-        int[] values = new int[count];
-        for (int i = 0; i < count; i++) values[i] = (int)Bits.Read(input, (long)i * bits, bits);
-        return values;
+        if (bits is < 0 or > 31) throw new InvalidDataException("Invalid packed integer array.");
+        var input = Read(checked((int)(((long)values.Length * bits + 7) / 8)));
+        for (int i = 0; i < values.Length; i++) values[i] = (int)Bits.Read(input, (long)i * bits, bits);
     }
     public void End() { if (Remaining != 0) throw new InvalidDataException("Unexpected trailing codec data."); }
 }

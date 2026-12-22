@@ -25,7 +25,8 @@ internal static class FrameHeader
             for (; done < Math.Min(count, 2); done++) types[done] = (OpenZlDataType)((token >> (4 + done * 2)) & 3);
         if (done < count)
         {
-            int[] packed = reader.Packed(count - done, 2);
+            Span<int> packed = count - done <= 16 ? stackalloc int[count - done] : new int[count - done];
+            reader.Packed(packed, 2);
             for (int i = 0; i < packed.Length; i++) types[done + i] = (OpenZlDataType)packed[i];
         }
         long?[] sizes = new long?[count];

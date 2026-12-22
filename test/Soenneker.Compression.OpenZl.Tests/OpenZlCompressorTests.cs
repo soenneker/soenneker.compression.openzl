@@ -7,6 +7,18 @@ namespace Soenneker.Compression.OpenZl.Tests;
 public sealed class OpenZlCompressorTests
 {
     [Test]
+    public async Task Decode_reuses_graph_storage_across_small_and_large_blocks()
+    {
+        // Three chains of 2, 18 and 4 alternating serial-to-numeric and numeric-to-serial nodes.
+        byte[] frame = Convert.FromHexString(
+            "DBA5B1D70001070301008A0401000000000200020013010000008A8422A14828128A8422A14828128A045555010000000000" +
+            "000000000000000000000000000000000000000000000200000000000000000012000501008A84220105000000000000020000040000");
+
+        byte[] decoded = new OpenZlCompressor().Decompress(frame);
+        await Assert.That(Convert.ToHexString(decoded)).IsEqualTo("020012000400");
+    }
+
+    [Test]
     public async Task Lz4_round_trips_across_match_table_boundaries()
     {
         var compressor = new OpenZlCompressor();

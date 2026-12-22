@@ -17,7 +17,7 @@ internal static class CodecDecoder
     };
     private static void Require(bool condition, string message = "Invalid codec input.") { if (!condition) throw new InvalidDataException(message); }
     private static void Numeric(CodecStream input) => Require(input.Type == OpenZlDataType.Numeric && Bits.NumericWidth(input.Width));
-    public static CodecStream[] Decode(GraphNode node, CodecStream[] inputs, DecodeBudget budget)
+    public static CodecStream[] Decode(GraphNode node, ReadOnlySpan<CodecStream> inputs, DecodeBudget budget)
     {
         int id = node.Codec;
         var h = new WireReader(node.Header);
